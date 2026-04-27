@@ -491,26 +491,35 @@ class PLCCommunicator(QThread):
             # 写入寄存器 - 使用write_register写入单个寄存器(功能码0x06)
             response = self.client.write_register(address, value, unit=1)
             
-            logger.debug(f"[WRITE] 响应类型: {type(response)}, 内容: {response}")
+            logger.info(f"[WRITE] 响应类型: {type(response)}, 内容: {response}")
             
             # 检查响应 - 兼容不同版本的pymodbus
             success = False
             if hasattr(response, 'isError'):
-                if not response.isError():
+                if response.isError():
+                    self.error_occurred.emit(f"[写入失败] HD{address-41088}={value} - 设备返回错误")
+                    logger.error(f"[WRITE] HD{address-41088} 写入失败 - isError=True")
+                else:
                     success = True
             elif hasattr(response, 'function_code'):
                 if response.function_code in [0x06, 6]:
                     success = True
+                else:
+                    self.error_occurred.emit(f"[写入失败] HD{address-41088}={value} - 功能码错误:{response.function_code}")
+                    logger.error(f"[WRITE] HD{address-41088} 写入失败 - function_code={response.function_code}")
             else:
-                # 没有isError属性，视为成功
-                success = True
+                # 没有isError属性，检查是否有exception_code
+                if hasattr(response, 'exception_code') and response.exception_code:
+                    self.error_occurred.emit(f"[写入失败] HD{address-41088}={value} - 异常码:{response.exception_code}")
+                    logger.error(f"[WRITE] HD{address-41088} 写入失败 - exception_code={response.exception_code}")
+                else:
+                    success = True
             
             if success:
                 self.error_occurred.emit(f"[写入成功] HD{address-41088}={value}")
                 logger.info(f"[WRITE] HD{address-41088} 写入成功")
                 return True
             else:
-                self.error_occurred.emit(f"写入寄存器{address}失败: 设备返回错误")
                 logger.error(f"[WRITE] HD{address-41088} 写入失败")
                 return False
             
@@ -548,27 +557,36 @@ class PLCCommunicator(QThread):
             registers = [low_word, high_word]
             response = self.client.write_registers(address, registers, unit=1)
             
-            logger.debug(f"[WRITE] 响应类型: {type(response)}, 内容: {response}")
+            logger.info(f"[WRITE] 响应类型: {type(response)}, 内容: {response}")
             
             # 检查响应 - pymodbus不同版本响应格式不同
             success = False
             if hasattr(response, 'isError'):
-                if not response.isError():
+                if response.isError():
+                    self.error_occurred.emit(f"[写入失败] HD{address-41088}={float_value:.2f} - 设备返回错误")
+                    logger.error(f"[WRITE] HD{address-41088} 写入失败 - isError=True")
+                else:
                     success = True
             elif hasattr(response, 'function_code'):
                 # pymodbus 2.x 某些版本使用function_code判断
                 if response.function_code in [0x10, 16]:
                     success = True
+                else:
+                    self.error_occurred.emit(f"[写入失败] HD{address-41088}={float_value:.2f} - 功能码错误:{response.function_code}")
+                    logger.error(f"[WRITE] HD{address-41088} 写入失败 - function_code={response.function_code}")
             else:
-                # 没有isError属性，视为成功
-                success = True
+                # 没有isError属性，检查是否有exception_code
+                if hasattr(response, 'exception_code') and response.exception_code:
+                    self.error_occurred.emit(f"[写入失败] HD{address-41088}={float_value:.2f} - 异常码:{response.exception_code}")
+                    logger.error(f"[WRITE] HD{address-41088} 写入失败 - exception_code={response.exception_code}")
+                else:
+                    success = True
             
             if success:
                 self.error_occurred.emit(f"[写入成功] HD{address-41088}={float_value:.2f}")
                 logger.info(f"[WRITE] HD{address-41088} 写入成功")
                 return True
             else:
-                self.error_occurred.emit(f"写入浮点数到寄存器{address}失败: 设备返回错误")
                 logger.error(f"[WRITE] HD{address-41088} 写入失败")
                 return False
             
@@ -577,6 +595,52 @@ class PLCCommunicator(QThread):
             self.error_occurred.emit(error_msg)
             logger.error(f"[WRITE] HD{address-41088} 异常: {traceback.format_exc()}")
         return False
+    
+    def write_holding_float_detailed(self, address, float_value):
+        """写入32位浮点数到保持寄存器，返回详细结果
+        
+        Args:
+            address: 起始寄存器地址（如41088对应HD0）
+            float_value: 32位浮点数值
+        
+        Returns:
+            tuple: (success: bool, info: str)
+        """
+        if not self.connected:
+            return False, "PLC未连接"
+        
+        try:
+            float_bytes = struct.pack('f', float_value)
+            int_value = struct.unpack('I', float_bytes)[0]
+            low_word = int_value & 0xFFFF
+            high_word = (int_value >> 16) & 0xFFFF
+            
+            logger.info(f"[WRITE] HD{address-41088}@{address} = {float_value} -> [{low_word}, {high_word}]")
+            
+            registers = [low_word, high_word]
+            response = self.client.write_registers(address, registers, unit=1)
+            
+            # 分析响应
+            if hasattr(response, 'isError') and response.isError():
+                err_msg = f"失败(isError)"
+                self.error_occurred.emit(f"[写入失败] HD{address-41088}={float_value:.2f}")
+                return False, err_msg
+            
+            if hasattr(response, 'function_code'):
+                if response.function_code in [0x10, 16]:
+                    self.error_occurred.emit(f"[写入成功] HD{address-41088}={float_value:.2f}")
+                    return True, f"成功(FC={hex(response.function_code)})"
+                else:
+                    return False, f"失败(FC={hex(response.function_code)})"
+            
+            if hasattr(response, 'exception_code') and response.exception_code:
+                return False, f"失败(异常码={response.exception_code})"
+            
+            self.error_occurred.emit(f"[写入成功] HD{address-41088}={float_value:.2f}")
+            return True, "成功"
+            
+        except Exception as e:
+            return False, f"异常:{str(e)[:30]}"
     
     def read_input_register(self, address, count=1):
         """读取输入寄存器"""
@@ -664,7 +728,7 @@ class PLCCommunicator(QThread):
                 data = self.read_all_data()
                 if data:
                     self.data_updated.emit(data)
-            time.sleep(0.1)
+            time.sleep(0.5)  # 500ms，每秒读取2次
     
     def read_all_data(self):
         """读取所有数据"""
@@ -717,9 +781,9 @@ class PLCCommunicator(QThread):
             if addr == 150:
                 logger.info(f"[M150 DEBUG] charge_start={data[name]}, raw_value={value}")
         
-        # 读取D时间寄存器 (D16-高低压侧加压耗时, D18-低压侧加压耗时, D20-保压当前时间)
-        d_time_regs = ['d16_high_charge_time', 'd18_low_charge_time', 'd20_hold_time']
-        d_time_addresses = [16, 18, 20]
+        # 读取D时间寄存器 (D16-高压侧加压耗时, D18-低压侧加压耗时, D20-保压当前时间, D22-排气当前时间)
+        d_time_regs = ['d16_high_charge_time', 'd18_low_charge_time', 'd20_hold_time', 'd22_exhaust_time']
+        d_time_addresses = [16, 18, 20, 22]
         for name, addr in zip(d_time_regs, d_time_addresses):
             value = self.read_input_register(addr)
             data[name] = value if value is not None else 0
@@ -809,23 +873,50 @@ class ScannerLineEdit(QLineEdit):
         # 扫码枪通常在100ms内输入完成所有字符
         self.scan_timeout = 200  # 毫秒，超过此时间认为是手动输入
         self.max_scan_length = 50  # 最大扫码长度限制
+        self.auto_complete_delay = 1000  # 无回车时自动完成延迟(ms)增加到1秒
+        
+        # 自动完成定时器
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setSingleShot(True)
+        self._auto_timer.timeout.connect(self._on_auto_complete)
+        
+        # 连接文本变化信号用于调试
+        self.textChanged.connect(self._on_text_changed)
+        self._last_scan_time = 0
+    
+    def _on_text_changed(self, text):
+        """文本变化时重置定时器"""
+        current_time = time.time() * 1000
+        if len(text) > 0:
+            # 有新文本，重置定时器
+            self._auto_timer.stop()
+            self._auto_timer.start(self.auto_complete_delay)
+            logger.info(f"[扫码枪] 文本变化，重置定时器: {text[:30]}...")
+        
+    def _on_auto_complete(self):
+        """定时器触发 - 检查输入框内容并解析"""
+        current_text = self.text().strip()
+        logger.info(f"[扫码枪] === 定时器触发! === 当前文本长度: {len(current_text)}, 内容: {current_text}")
+        if current_text and len(current_text) >= 5:
+            logger.info(f"[扫码枪] 触发解析信号!")
+            self.scan_completed.emit(current_text)
+            self.setText("")
+        else:
+            logger.info(f"[扫码枪] 文本太短，跳过")
         
     def keyPressEvent(self, event):
         """重写键盘事件"""
         current_time = time.time() * 1000
         
         if event.key() == Qt.Key_Return or event.key() == Qt.Key_Enter:
-            # 如果是回车键，检查是否是扫码输入
-            # 扫码枪输入特征：缓冲区有数据 且 最后输入时间距现在较短
-            if self.scan_buffer and (current_time - self.last_key_time) < self.scan_timeout:
-                # 扫码枪输入 - 使用缓冲区数据
-                final_data = self.scan_buffer
-                self.scan_buffer = ""
-                self.scan_completed.emit(final_data)
-                self.setText("")  # 清空输入框显示
-            elif self.text().strip():
-                # 手动输入
-                self.scan_completed.emit(self.text().strip())
+            # 停止自动完成定时器
+            self._auto_timer.stop()
+            
+            current_text = self.text().strip()
+            if current_text:
+                logger.info(f"[扫码枪] 回车触发解析: {current_text}")
+                self.scan_completed.emit(current_text)
+                self.setText("")
             return
         
         # 收集输入字符
@@ -841,9 +932,25 @@ class ScannerLineEdit(QLineEdit):
             if len(self.scan_buffer) < self.max_scan_length:
                 self.scan_buffer += char
             self.last_key_time = current_time
+            
+            # 重置自动完成定时器
+            self._auto_timer.stop()
+            self._auto_timer.start(self.auto_complete_delay)
         
         # 调用父类方法显示输入
         super().keyPressEvent(event)
+    
+    def focusOutEvent(self, event):
+        """失去焦点时也触发一次检查"""
+        # 停止定时器
+        self._auto_timer.stop()
+        # 检查是否需要解析
+        current_text = self.text().strip()
+        if current_text and len(current_text) >= 5:
+            logger.info(f"[扫码枪] 失去焦点时触发解析: {current_text}")
+            self.scan_completed.emit(current_text)
+            self.setText("")
+        super().focusOutEvent(event)
 
 # ============================================================================
 # 焦点感知输入控件 - 防止PLC数据覆盖用户输入
@@ -1210,7 +1317,51 @@ class VirtualKeyboardFull(QDialog):
         self.is_shift = False
         self.is_caps = False
         self._is_closing = False  # 防止重复关闭
+        
+        # 扫码枪接收器
+        self._scan_buffer = ""
+        self._scan_last_time = 0
+        self._scan_timeout = 200  # 扫码枪识别超时(ms)
+        
         self.init_ui()
+        
+        # 创建后立即设置焦点到隐藏的扫码接收器
+        QTimer.singleShot(100, self._setup_scan_receiver)
+    
+    def _setup_scan_receiver(self):
+        """设置扫码枪接收器"""
+        # 创建隐藏的输入框接收扫码枪数据
+        self.scan_receiver = QLineEdit(self)
+        self.scan_receiver.setVisible(False)  # 隐藏但存在
+        self.scan_receiver.setFocus()  # 获取焦点
+        self.scan_receiver.installEventFilter(self)
+    
+    def eventFilter(self, obj, event):
+        """事件过滤器 - 接收扫码枪输入"""
+        if obj == self.scan_receiver and event.type() == QEvent.KeyPress:
+            current_time = int(time.time() * 1000)
+            
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                # 回车键：检查是否是扫码枪输入结束
+                if self._scan_buffer and (current_time - self._scan_last_time) < self._scan_timeout:
+                    logger.info(f"[虚拟键盘扫码] 检测到扫码数据: {self._scan_buffer}")
+                    # 将扫码数据填入显示框
+                    self.display.setText(self._scan_buffer)
+                    self._scan_buffer = ""
+                    self.scan_receiver.clear()
+                    return True
+            else:
+                # 收集字符
+                char = event.text()
+                if char:
+                    # 检查是否超时
+                    if current_time - self._scan_last_time > self._scan_timeout:
+                        self._scan_buffer = ""
+                    self._scan_buffer += char
+                    self._scan_last_time = current_time
+                return True  # 拦截按键，不传递给其他控件
+        
+        return super().eventFilter(obj, event)
     
     def init_ui(self):
         """初始化键盘UI"""
@@ -1511,6 +1662,8 @@ def show_virtual_keyboard(widget, parent=None, title="键盘"):
     try:
         logger.debug("show_virtual_keyboard: 执行 kb.exec_()")
         _keyboard_visible = True
+        # 保存键盘实例到事件过滤器，供扫码枪检测使用
+        VirtualKeyboardEventFilter._keyboard = kb
         kb.exec_()
         logger.debug(f"show_virtual_keyboard: kb.exec_() 返回, result={kb.result()}")
     except Exception as e:
@@ -1544,6 +1697,7 @@ class VirtualKeyboardEventFilter(QObject):
     _main_window = None
     _keyboard_visible = False  # 跟踪键盘是否正在显示
     _last_trigger_widget = None  # 上次触发键盘的控件
+    _keyboard = None  # 当前显示的虚拟键盘实例
     
     @classmethod
     def install(cls, app, main_window):
@@ -1553,27 +1707,70 @@ class VirtualKeyboardEventFilter(QObject):
             cls._main_window = main_window
             cls._instance = cls()
             app.installEventFilter(cls._instance)
+
+    def _close_keyboard_and_input(self, scan_data):
+        try:
+            logger.info(f"[扫码枪] 处理扫码数据: {scan_data}")
+            
+            # 关闭键盘
+            if self._keyboard:
+                try:
+                    if self._keyboard.isVisible():
+                        self._keyboard.close()
+                except:
+                    pass
+            
+            global _keyboard_visible
+            _keyboard_visible = False
+            
+            # 传递数据到目标控件
+            target = self._last_trigger_widget
+            if target:
+                try:
+                    # 使用 QTimer.singleShot 延迟执行，避免在事件处理中修改UI
+                    QTimer.singleShot(50, lambda: self._deliver_scan_data(target, scan_data))
+                except Exception as e:
+                    logger.error(f"[扫码枪] 延迟传递数据失败: {e}")
+        except Exception as e:
+            logger.error(f"[扫码枪] _close_keyboard_and_input 异常: {e}")
     
+    def _deliver_scan_data(self, target, scan_data):
+        """安全地将扫码数据传递给目标控件"""
+        try:
+            if hasattr(target, "setText"):
+                target.setText(scan_data)
+            if hasattr(target, "setFocus"):
+                target.setFocus()
+            # 触发扫码完成信号
+            if hasattr(target, "scan_completed"):
+                target.scan_completed.emit(scan_data)
+        except RuntimeError as e:
+            logger.error(f"[扫码枪] 目标控件已销毁: {e}")
+        except Exception as e:
+            logger.error(f"[扫码枪] 传递数据失败: {e}")
+
     def eventFilter(self, obj, event):
-        """事件过滤器 - 仅在点击输入控件时触发虚拟键盘"""
-        # 只处理鼠标左键点击事件
+        # 简化：只处理鼠标点击，不处理键盘事件（扫码由VirtualKeyboardFull内部处理）
         if event.type() != QEvent.MouseButtonPress:
             return False
         if event.button() != Qt.LeftButton:
             return False
         
-        # 如果键盘正在显示，禁用过滤器，防止干扰键盘按钮
         global _keyboard_visible
         if _keyboard_visible:
             return False
         
-        # 获取被点击的控件
         clicked_widget = obj
         
         
         # 关键：检查被点击的控件是否是输入控件
         # 注意：只有直接点击输入控件才触发键盘，不依赖焦点控件
         is_input_widget = isinstance(clicked_widget, (QLineEdit, QSpinBox, QDoubleSpinBox))
+        
+        # 如果是ScannerLineEdit（扫码输入框），不触发虚拟键盘，直接让扫码枪输入
+        if isinstance(clicked_widget, ScannerLineEdit):
+            logger.info("[键盘事件] 扫码输入框不触发虚拟键盘")
+            return False
         
         # 如果被点击的是 QLineEdit 但只读，不触发
         if isinstance(clicked_widget, QLineEdit) and clicked_widget.isReadOnly():
@@ -1775,9 +1972,9 @@ class MonitorPage(QWidget):
         info_layout.addWidget(self.lbl_model_name, 1, 1)
         
         info_layout.addWidget(QLabel("序列号:"), 2, 0)
-        self.serial_input = QLineEdit()
-        self.serial_input.setPlaceholderText("输入序列号")
-        info_layout.addWidget(self.serial_input, 2, 1)
+        self.lbl_serial_number = QLabel("-")
+        self.lbl_serial_number.setStyleSheet("color: #2ecc71; font-weight: bold;")
+        info_layout.addWidget(self.lbl_serial_number, 2, 1)
         
         info_group.setLayout(info_layout)
         layout.addWidget(info_group)
@@ -2383,7 +2580,7 @@ class MonitorPage(QWidget):
         timeout_exhaust_layout = QVBoxLayout(timeout_exhaust_widget)
         timeout_exhaust_layout.setSpacing(2)
         timeout_exhaust_layout.setContentsMargins(0, 0, 0, 0)
-        timeout_exhaust_layout.addWidget(QLabel("超时设定"))
+        timeout_exhaust_layout.addWidget(QLabel("设定排空时间"))
         self.lbl_exhaust_timeout_set = QLabel("0 S")
         self.lbl_exhaust_timeout_set.setStyleSheet("font-size: 13px; color: #7f8c8d;")
         timeout_exhaust_layout.addWidget(self.lbl_exhaust_timeout_set)
@@ -2530,69 +2727,168 @@ class MonitorPage(QWidget):
         self.scan_status.setText(f"扫码成功: {clean_data} (长度:{len(clean_data)})")
         self.scan_status.setStyleSheet("color: #3498db;")
         
-        # 解析二维码数据
+        # 解析二维码数据（优先使用JSON解析的机型和序列号）
         parsed_data = self.parse_qr_code(clean_data)
         
-        # 在数据库中查找机型
-        model = self.db_manager.get_model_by_scan(clean_data)
+        # 从解析结果中获取机型和序列号
+        parsed_model_code = parsed_data.get('model_code', '')
+        parsed_serial_number = parsed_data.get('serial_number', '')
+        
+        # 存储到实例属性，供报告页面使用
+        self._current_model_code = parsed_model_code
+        self._current_serial_number = parsed_serial_number
+        
+        logger.info(f"[扫码] 原始数据: '{clean_data}'")
+        logger.info(f"[扫码] 机型={parsed_model_code}, 序列号={parsed_serial_number}")
+        logger.info(f"[扫码] 完整解析结果: {parsed_data}")
+        
+        # 在数据库中查找机型（优先使用二维码解析的机型码）
+        model = None
+        if parsed_model_code:
+            model = self.db_manager.get_model_by_code(parsed_model_code)
+        
+        if not model:
+            model = self.db_manager.get_model_by_scan(clean_data)
         
         if model:
             self.current_model = model
-            self.lbl_model_code.setText(model['model_code'])
+            # 优先使用二维码解析的机型码（大小写敏感），其次使用数据库的
+            self.lbl_model_code.setText(parsed_model_code if parsed_model_code else model['model_code'])
             self.lbl_model_name.setText(model['model_name'])
+            # 显示序列号
+            if parsed_serial_number:
+                self.lbl_serial_number.setText(parsed_serial_number)
+            else:
+                self.lbl_serial_number.setText("-")
             self.lbl_high_set.setText(f"{model['high_pressure']:.2f} MPa")
             self.lbl_low_set.setText(f"{model['low_pressure']:.2f} MPa")
             self.lbl_hold_time.setText(f"{model['hold_time']} s")
             self.lbl_tolerance.setText(f"±{model['tolerance']:.2f} MPa")
             
-            self.scan_status.setText(f"✓ 匹配成功: {model['model_name']} [{model['model_code']}]")
+            self.scan_status.setText(f"✓ 匹配成功: {model['model_name']} [{parsed_model_code if parsed_model_code else model['model_code']}]")
             self.scan_status.setStyleSheet("color: #27ae60; font-weight: bold;")
             
             # 保存扫码记录
-            self.db_manager.save_scan_record(clean_data, model['model_code'], str(parsed_data))
+            self.db_manager.save_scan_record(clean_data, parsed_model_code if parsed_model_code else model['model_code'], str(parsed_data))
         else:
             self.current_model = None
-            # 详细提示未匹配原因
-            parsed_code = parsed_data.get('model_code', '未解析到')
-            self.scan_status.setText(f"⚠ 未找到匹配机型 (解析:{parsed_code})")
-            self.scan_status.setStyleSheet("color: #e74c3c;")
-            # 显示原始数据供调试
-            print(f"[扫码调试] 原始数据: '{clean_data}'")
-            print(f"[扫码调试] 解析结果: {parsed_data}")
-            QMessageBox.warning(self, "未匹配", 
-                f"未找到与 '{clean_data}' 匹配的机型数据\n\n"
-                f"解析结果: {parsed_data}\n\n"
-                f"提示: 数据库中注册的机型代码格式为 05KxxG (如 05K05G)")
-
-            self.scan_status.setStyleSheet("color: #e74c3c;")
-            QMessageBox.warning(self, "未匹配", f"未找到与 '{scan_data}' 匹配的机型数据")
+            # 即使数据库没有匹配，也显示二维码解析的结果
+            if parsed_model_code:
+                self.lbl_model_code.setText(parsed_model_code)
+                self.lbl_model_name.setText("(未注册)")
+                if parsed_serial_number:
+                    self.lbl_serial_number.setText(parsed_serial_number)
+                else:
+                    self.lbl_serial_number.setText("-")
+                self.scan_status.setText(f"⚠ 机型未注册 [{parsed_model_code}]")
+                self.scan_status.setStyleSheet("color: #f39c12; font-weight: bold;")
+                self.db_manager.save_scan_record(clean_data, parsed_model_code, str(parsed_data))
+            else:
+                # 详细提示未匹配原因
+                self.scan_status.setText(f"⚠ 未解析到机型信息")
+                self.scan_status.setStyleSheet("color: #e74c3c;")
+                # 显示原始数据供调试
+                logger.info(f"[扫码调试] 原始数据: '{clean_data}'")
+                logger.info(f"[扫码调试] 解析结果: {parsed_data}")
+                QMessageBox.warning(self, "未匹配", 
+                    f"未找到与 '{clean_data}' 匹配的机型数据\n\n"
+                    f"解析结果: {parsed_data}\n\n"
+                    f"提示: 数据库中注册的机型代码格式为 05KxxG (如 05K05G)")
     
     def parse_qr_code(self, data):
-        """解析二维码数据，支持多种格式"""
+        """解析二维码数据，支持多种格式
+        
+        解析规则：
+        - "s_no":"后面是序列号（大小写敏感）
+        - "m_cde":"或 "cde":"后面是机型（大小写敏感）
+        - "s_odm":"后面是订单号
+        示例: {"m_cde":"5H120A19402","s_no":"1426Z52039",...}
+        """
         result = {}
         
         if not data:
+            logger.warning("[二维码解析] 输入数据为空!")
             return result
+        
+        logger.info(f"[二维码解析] 收到数据，长度={len(data)}, 内容: {repr(data)}")
         
         # 尝试JSON格式解析
         if data.startswith('{') or data.startswith('['):
             try:
                 json_data = json.loads(data)
                 result['raw_json'] = json_data
-                # 提取常见字段
-                for key in ['model_code', 'modelCode', 'code', 'sn', 'serial', 'date', 'Date', 'productionDate']:
-                    if key in json_data:
-                        result['model_code'] = json_data[key]
-                        break
-                if 'sn' in json_data:
-                    result['serial_number'] = json_data['sn']
-                if 'serial' in json_data:
-                    result['serial_number'] = json_data['serial']
+                
+                # 提取序列号 s_no（大小写敏感）
+                if 's_no' in json_data:
+                    result['serial_number'] = json_data['s_no']
+                
+                # 提取机型 m_cde 或 cde（大小写敏感）
+                if 'm_cde' in json_data:
+                    result['model_code'] = json_data['m_cde']
+                elif 'cde' in json_data:
+                    result['model_code'] = json_data['cde']
+                    logger.info(f"[二维码解析] 从 cde 字段提取机型: {result['model_code']}")
+                
+                # 提取订单号 s_odm
+                if 's_odm' in json_data:
+                    result['order_no'] = json_data['s_odm']
+                    logger.info(f"[二维码解析] 从 s_odm 提取订单号: {result['order_no']}")
+                
+                # 备用：尝试其他常见字段
+                if not result.get('serial_number'):
+                    for key in ['sn', 'serial', 'S_NO', 'SERIAL']:
+                        if key in json_data:
+                            result['serial_number'] = json_data[key]
+                            break
+                
+                if not result.get('model_code'):
+                    for key in ['model_code', 'modelCode', 'code', 'CODE', 'm_cde_upper']:
+                        if key in json_data:
+                            result['model_code'] = json_data[key]
+                            break
+                
                 if 'date' in json_data:
                     result['production_date'] = json_data['date']
+                
+                logger.info(f"[二维码解析] 解析结果: 机型={result.get('model_code')}, 序列号={result.get('serial_number')}")
                 return result
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError) as e:
+                logger.warning(f"[二维码解析] JSON解析失败: {e}")
                 pass
+        
+        # 尝试修复非标准JSON格式（如 {"cde":"xxx""s_no":"xxx"...}）
+        # 这种格式引号连接在一起，需要处理
+        try:
+            # 将 "" 替换为 ":"" 格式
+            fixed_data = data.replace('""', '","')
+            # 去掉多余的大括号
+            fixed_data = fixed_data.strip('{}')
+            if fixed_data.startswith('{'):
+                fixed_data = fixed_data[1:]
+            if fixed_data.endswith('}'):
+                fixed_data = fixed_data[:-1]
+            
+            # 再次尝试解析
+            json_data = json.loads('{' + fixed_data + '}')
+            result['raw_json'] = json_data
+            
+            if 'cde' in json_data:
+                result['model_code'] = json_data['cde']
+                logger.info(f"[二维码解析] 修复格式后提取机型 cde: {result['model_code']}")
+            
+            if 's_no' in json_data:
+                result['serial_number'] = json_data['s_no']
+                logger.info(f"[二维码解析] 修复格式后提取序列号 s_no: {result['serial_number']}")
+            
+            if 's_odm' in json_data:
+                result['order_no'] = json_data['s_odm']
+                logger.info(f"[二维码解析] 修复格式后提取订单号 s_odm: {result['order_no']}")
+            
+            if result.get('model_code') or result.get('serial_number'):
+                logger.info(f"[二维码解析] 修复格式后解析成功: 机型={result.get('model_code')}, 序列号={result.get('serial_number')}")
+                return result
+        except Exception as e:
+            logger.warning(f"[二维码解析] 修复格式解析也失败: {e}")
         
         # 提取机型编码 - 支持多种格式
         # 格式1: 05K05G
@@ -2640,6 +2936,7 @@ class MonitorPage(QWidget):
         
         # 开始测试按钮 (M50) - 按住为1，弹起为0
         if device == 'start_test':
+            self._start_button_pressed = True  # 设置启动按钮标志，用于清除合格状态
             self.plc_comm.write_coil(50, True)   # M50=1 保持按住状态
             return
         
@@ -2735,12 +3032,13 @@ class MonitorPage(QWidget):
                 self.report_info_label.setText("待测试")
         
         # 更新状态显示
+        # 急停按钮接通时(X20=1)显示绿色"急停未触发"，未接通时(X20=0)显示红色"急停已触发"
         if data.get('emergency'):
-            self.emergency_status.setText("● 急停触发")
-            self.emergency_status.setStyleSheet("color: #e74c3c; font-weight: bold;")
+            self.emergency_status.setText("● 急停未触发")
+            self.emergency_status.setStyleSheet("color: #27ae60; font-weight: bold;")
         else:
-            self.emergency_status.setText("● 急停正常")
-            self.emergency_status.setStyleSheet("color: #27ae60;")
+            self.emergency_status.setText("● 急停已触发")
+            self.emergency_status.setStyleSheet("color: #e74c3c; font-weight: bold;")
         
         # 更新门锁状态(根据X4-X7)
         door_lock_left_top = data.get('door_lock_left_top', False)
@@ -2969,6 +3267,55 @@ class MonitorPage(QWidget):
         
         # ===== 加压流程监控 (M150) =====
         charge_active = data.get('charge_start', False)
+        hold_pass = data.get('hold_pass', False)  # M152 保压合格标志
+        door_open = data.get('door_open', False)  # 开门中
+        high_p = data.get('high_pressure', 0)  # 高压当前压力
+        
+        # 判断是否需要清除合格状态（下次按下启动、或急停、或开门中=1）
+        start_button_pressed = getattr(self, '_start_button_pressed', False)
+        emergency_active = data.get('emergency', False)
+        self._start_button_pressed = False  # 重置启动按钮标志
+        
+        # ===== 测试阶段显示（根据M150状态） =====
+        if charge_active:
+            # M150=1时显示测试中
+            self.test_phase.setText("测试中")
+            self.test_phase.setStyleSheet("font-size: 16px; color: #e67e22; font-weight: bold;")
+        elif hold_pass:
+            # 保压合格时显示合格
+            self.test_phase.setText("合格 ✓")
+            self.test_phase.setStyleSheet("font-size: 16px; color: #27ae60; font-weight: bold;")
+        elif start_button_pressed or emergency_active or door_open:
+            # 启动按钮按下、或急停、或开门中时显示待机
+            self.test_phase.setText("待机")
+            self.test_phase.setStyleSheet("font-size: 16px; color: #3498db; font-weight: bold;")
+        else:
+            # 其他情况显示待机
+            self.test_phase.setText("待机")
+            self.test_phase.setStyleSheet("font-size: 16px; color: #3498db; font-weight: bold;")
+        
+        # ===== 测试结果显示 =====
+        if hold_pass:
+            self.test_result.setText("合格 ✓")
+            self.test_result.setStyleSheet("""
+                font-size: 18px; 
+                font-weight: bold; 
+                color: #27ae60;
+                background: #d5f5e3;
+                padding: 10px;
+                border-radius: 5px;
+            """)
+        else:
+            self.test_result.setText("待机")
+            self.test_result.setStyleSheet("""
+                font-size: 18px; 
+                font-weight: bold; 
+                color: #3498db;
+                background: #d4e6f1;
+                padding: 10px;
+                border-radius: 5px;
+            """)
+        
         if charge_active:
             self.charge_indicator.setText("●")
             self.charge_indicator.setStyleSheet("color: #27ae60; font-size: 27px;")
@@ -3090,13 +3437,14 @@ class MonitorPage(QWidget):
         high_p = data.get('high_pressure', 0)  # 当前高压压力
         low_p = data.get('low_pressure', 0)  # 当前低压压力
         
-        # 更新排气时间显示
+        # 更新排气时间显示（排气延时时间HD24）
+        hd24 = data.get('hd24', 0)  # 排气延时时间 HD24
         if hasattr(self, 'lbl_exhaust_time_current'):
             self.lbl_exhaust_time_current.setText(f"{d22} S")
         if hasattr(self, 'lbl_exhaust_time_set'):
-            self.lbl_exhaust_time_set.setText(f"{d22}/{hd22} S")
+            self.lbl_exhaust_time_set.setText(f"{d22}/{hd24} S")
         if hasattr(self, 'lbl_exhaust_timeout_set'):
-            self.lbl_exhaust_timeout_set.setText(f"{hd22} S")
+            self.lbl_exhaust_timeout_set.setText(f"{hd24} S")
         
         # 更新高压排气进度条 (当前压力范围: HD10 -> HD0)
         if hasattr(self, 'high_exhaust_progress'):
@@ -3122,9 +3470,10 @@ class MonitorPage(QWidget):
         if hasattr(self, 'lbl_low_exhaust_value'):
             self.lbl_low_exhaust_value.setText(f"{low_p:.2f} MPa")
         
-        # 排气指示灯（基于是否有排气时间变化）
+        # 排气指示灯（基于M152状态，M152=1时点亮）
         if hasattr(self, 'exhaust_indicator'):
-            if d22 > 0:
+            hold_pass = data.get('hold_pass', False)  # M152
+            if hold_pass:  # M152=1时点亮
                 self.exhaust_indicator.setText("●")
                 self.exhaust_indicator.setStyleSheet("color: #3498db; font-size: 27px;")
             else:
@@ -3142,26 +3491,53 @@ class MonitorPage(QWidget):
             self._prepare_report_data(data)
             # 切换到报告页面
             self._switch_to_report_page()
+        
+        # ===== X22触发切换回实时监控页面 =====
+        # X22=1（开门按钮按下）时，切换回实时监控页面
+        door_open_signal = data.get('door_open_btn', False)  # X22
+        x22_rising_edge = door_open_signal and not getattr(self, '_x22_last_state', False)
+        self._x22_last_state = door_open_signal
+        
+        if x22_rising_edge:
+            logger.info("[页面切换] X22上升沿，切换到实时监控页面")
+            self._switch_to_monitor_page()
+    
+    def _switch_to_monitor_page(self):
+        """切换到实时监控页面"""
+        main_window = self.window()
+        if hasattr(main_window, 'tabs'):
+            # 找到实时监控页面的索引
+            for i in range(main_window.tabs.count()):
+                tab_text = main_window.tabs.tabText(i)
+                if "实时监控" in tab_text:
+                    main_window.tabs.setCurrentIndex(i)
+                    break
     
     def _prepare_report_data(self, data):
-        """准备报告数据"""
-        # 获取测试参数
+        """准备报告数据 - 测试结束时采集HD0和HD4的值"""
+        # 获取测试参数（测试结束时采集的值）
         high_p = data.get('high_pressure', 0)
         low_p = data.get('low_pressure', 0)
-        hd0 = data.get('hd0', 0)  # 高压设定
-        hd4 = data.get('hd4', 0)  # 低压设定
+        
+        # 测试结束时的HD0和HD4（高压/低压测试压力设定值）
+        hd0 = data.get('hd0', 0)  # 高压测试压力设定
+        hd4 = data.get('hd4', 0)  # 低压测试压力设定
         hd10 = data.get('hd10', 0)  # 排空压力
         d20 = data.get('d20_hold_time', 0)  # 保压时间
         hd20 = data.get('hd20', 0)  # 保压时间设定
         
+        # 优先使用二维码解析的机型和序列号
+        model_code = getattr(self, '_current_model_code', '') or self.lbl_model_code.text() if hasattr(self, 'lbl_model_code') else ""
+        serial_number = getattr(self, '_current_serial_number', '') or ""
+        
         # 保存报告数据
         self._test_pass_data = {
             'test_time': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            'model_code': self.lbl_model_code.text() if hasattr(self, 'lbl_model_code') else "-",
-            'serial_number': self.serial_input.text() if hasattr(self, 'serial_input') else "-",
+            'model_code': model_code if model_code else "-",
+            'serial_number': serial_number if serial_number else "-",
             'operator': self.operator_input.text() if hasattr(self, 'operator_input') else "-",
-            'high_pressure': high_p,
-            'low_pressure': low_p,
+            'high_pressure': hd0,  # 测试结束时的HD0值作为高压测试压力
+            'low_pressure': hd4,   # 测试结束时的HD4值作为低压测试压力
             'high_set': hd0,
             'low_set': hd4,
             'exhaust_pressure': hd10,
@@ -3412,7 +3788,7 @@ class MonitorPage(QWidget):
                     'scan_code': self.lbl_model_code.text() if hasattr(self, 'lbl_model_code') else '',
                     'model_code': self.lbl_model_code.text() if hasattr(self, 'lbl_model_code') else '',
                     'model_name': '',
-                    'serial_number': self.serial_input.text() if hasattr(self, 'serial_input') else '',
+                    'serial_number': self.lbl_serial_number.text() if hasattr(self, 'lbl_serial_number') else '',
                     'operator': self.operator_input.text() if hasattr(self, 'operator_input') else '',
                     'high_pressure': self._current_judgment.get('high_pressure', 0),
                     'low_pressure': self._current_judgment.get('low_pressure', 0),
@@ -4700,6 +5076,10 @@ class SettingsPage(QWidget):
         self.password_dialog = None  # 密码对话框引用
         self.settings_widget = None  # 设置界面
         self.is_initialized = False  # 是否已初始化设置界面
+        self._write_protection_until = 0  # 写入保护截止时间（防止PLC轮询覆盖）
+        
+        # 监听PLC连接状态变化
+        self.plc_comm.connection_status.connect(self.on_plc_connection_changed)
         
         # 初始显示锁定提示
         self.init_locked_ui()
@@ -4734,6 +5114,27 @@ class SettingsPage(QWidget):
         """页面显示时调用"""
         super().showEvent(event)
         self.request_authentication()
+        # 页面显示时更新通讯状态
+        self._update_connection_display()
+    
+    def on_plc_connection_changed(self, connected):
+        """PLC连接状态变化时更新显示"""
+        self._update_connection_display()
+    
+    def _update_connection_display(self):
+        """更新通讯状态显示"""
+        if not hasattr(self, 'connection_status'):
+            return
+        
+        # 使用plc_comm的connected属性判断连接状态
+        is_connected = getattr(self.plc_comm, 'connected', False)
+        
+        if is_connected:
+            self.connection_status.setText("状态: 通讯正常")
+            self.connection_status.setStyleSheet("color: #27ae60; padding: 10px; background: #d5f5e3; border-radius: 5px;")
+        else:
+            self.connection_status.setText("状态: 未通讯")
+            self.connection_status.setStyleSheet("color: #e74c3c; padding: 10px; background: #fadbd8; border-radius: 5px;")
     
     def request_authentication(self):
         """请求身份验证"""
@@ -4829,6 +5230,9 @@ class SettingsPage(QWidget):
         self.settings_widget.show()
         self.locked_widget.hide()
         
+        # 更新PLC通讯状态显示
+        self._update_connection_display()
+        
         # 确保布局正确
         if self.layout() is None:
             main_layout = QVBoxLayout(self)
@@ -4859,7 +5263,7 @@ class SettingsPage(QWidget):
         
         form_layout.addWidget(QLabel("IP地址:"), 1, 0)
         self.plc_ip = QLineEdit()
-        self.plc_ip.setText("192.168.1.1")
+        self.plc_ip.setText("192.168.1.2")
         form_layout.addWidget(self.plc_ip, 1, 1)
         
         form_layout.addWidget(QLabel("端口:"), 2, 0)
@@ -4951,7 +5355,7 @@ class SettingsPage(QWidget):
         row += 1
         group_layout.addWidget(QLabel("低压充到最高设定压力 (MPa):"), row, 0)
         self.low_charge_pressure = FocusAwareDoubleSpinBox()
-        self.low_charge_pressure.setRange(0.1, 3.0)
+        self.low_charge_pressure.setRange(0.1, 3.5)
         self.low_charge_pressure.setSingleStep(0.1)
         self.low_charge_pressure.setDecimals(2)
         self.low_charge_pressure.setValue(0.8)
@@ -5070,6 +5474,19 @@ class SettingsPage(QWidget):
         """)
         self.btn_apply_settings.clicked.connect(self.apply_settings)
         btn_layout.addWidget(self.btn_apply_settings)
+        
+        self.btn_test_write = QPushButton("测试写入HD0")
+        self.btn_test_write.setStyleSheet("""
+            QPushButton {
+                background: #e74c3c;
+                color: white;
+                padding: 10px 30px;
+                border: none;
+                border-radius: 3px;
+            }
+        """)
+        self.btn_test_write.clicked.connect(self.test_write_hd0)
+        btn_layout.addWidget(self.btn_test_write)
         
         self.btn_save_settings = QPushButton("保存设置")
         self.btn_save_settings.setStyleSheet("""
@@ -5556,6 +5973,7 @@ class SettingsPage(QWidget):
         
         results = []
         errors = []
+        details = []  # 详细诊断信息
         
         # ========== 压力寄存器 (32位浮点数格式) ==========
         # 使用write_holding_float方法，将float值转换为IEEE 754单精度浮点数
@@ -5576,7 +5994,9 @@ class SettingsPage(QWidget):
         # 写入压力寄存器 (32位浮点数)
         for addr, value, desc in pressure_regs:
             # 转换为32位浮点数写入
-            if self.plc_comm.write_holding_float(addr, float(value)):
+            success, response_info = self.plc_comm.write_holding_float_detailed(addr, float(value))
+            details.append(f"{desc.split('=')[0]}: 值={value:.2f} -> {response_info}")
+            if success:
                 results.append(f"{desc}={value:.2f}MPa")
             else:
                 errors.append(desc.split('=')[0])
@@ -5594,16 +6014,176 @@ class SettingsPage(QWidget):
         for addr, value, desc in time_regs:
             if self.plc_comm.write_holding_register(addr, int(value)):
                 results.append(f"{desc}={value}s")
+                details.append(f"{desc.split('=')[0]}: 值={value} -> 成功")
             else:
                 errors.append(desc.split('=')[0])
+                details.append(f"{desc.split('=')[0]}: 值={value} -> 失败")
         
         # 显示结果
         if errors:
             QMessageBox.warning(self, "部分失败", 
-                f"以下寄存器写入失败: {', '.join(errors)}\n\n已成功写入: {len(results)}项")
+                f"以下寄存器写入失败: {', '.join(errors)}\n\n已成功写入: {len(results)}项\n\n"
+                f"详细诊断:\n{chr(10).join(details)}")
         else:
             QMessageBox.information(self, "成功", 
-                f"参数已成功写入PLC!\n\n写入内容:\n{chr(10).join(results)}")
+                f"参数已成功写入PLC!\n\n写入内容:\n{chr(10).join(results)}\n\n"
+                f"详细诊断:\n{chr(10).join(details)}")
+        
+        # 写入成功后，立即读取并更新UI（防止PLC轮询覆盖）
+        import time
+        self._write_protection_until = time.time() + 2.0  # 保护2秒
+        
+        # 立即读取最新值并更新UI
+        self._refresh_hd_values_from_plc()
+        
+        # 启动持续保护：多次检测并重新写入（对抗PLC程序覆盖）
+        self._start_write_protection()
+    
+    def _start_write_protection(self):
+        """启动写入保护 - 持续检测并重新写入被PLC覆盖的值
+        
+        注意: PLC轮询间隔为100ms，为对抗PLC程序覆盖，需要更短的写入间隔
+        """
+        import time
+        protection_start = time.time()
+        max_duration = 15  # 保护持续15秒（增加到15秒）
+        write_interval = 50  # 写入间隔50ms（远小于PLC轮询100ms，确保多次写入机会）
+        write_count = 0
+        
+        def protect_loop():
+            nonlocal write_count
+            # 超过保护时间则停止
+            if time.time() - protection_start > max_duration:
+                logger.info(f"[写入保护] 保护周期结束，共写入{write_count}次")
+                return
+            
+            # 收集需要保护的寄存器和目标值
+            float_regs = [
+                (41088, self.high_charge_pressure.value()),
+                (41092, self.low_charge_pressure.value()),
+                (41096, self.air_pressure_alarm.value()),
+                (41098, self.high_exhaust_pressure.value()),
+                (41100, self.comp_air_pressure_alarm.value()),
+                (41102, self.low_exhaust_pressure.value()),
+                (41118, self.high_tolerance.value()),
+                (41122, self.low_tolerance.value()),
+                (41126, self.low_exhaust_set.value()),
+            ]
+            
+            int_regs = [
+                (41104, self.high_timeout.value()),
+                (41106, self.low_timeout.value()),
+                (41108, self.hold_time.value()),
+                (41110, self.exhaust_timeout.value()),
+                (41112, self.door_delay.value()),
+            ]
+            
+            # 立即写入所有浮点数寄存器（不做检测，直接写入）
+            for addr, target_val in float_regs:
+                self.plc_comm.write_holding_float(addr, target_val)
+            
+            # 立即写入所有整数寄存器
+            for addr, target_val in int_regs:
+                self.plc_comm.write_holding_register(addr, int(target_val))
+            
+            write_count += 1
+            
+            # 继续下一次写入（50ms间隔，远小于PLC轮询100ms）
+            QTimer.singleShot(write_interval, protect_loop)
+        
+        # 启动保护循环
+        QTimer.singleShot(10, protect_loop)  # 首次延迟10ms就开始写入
+    
+    def test_write_hd0(self):
+        """测试写入HD0寄存器 - 用于诊断问题"""
+        if not self.plc_comm.connected:
+            QMessageBox.warning(self, "警告", "PLC未连接")
+            return
+        
+        import struct
+        # 测试值：1.5
+        test_value = 1.5
+        float_bytes = struct.pack('f', test_value)
+        int_value = struct.unpack('I', float_bytes)[0]
+        low_word = int_value & 0xFFFF
+        high_word = (int_value >> 16) & 0xFFFF
+        
+        try:
+            logger.info(f"[测试写入] HD0 = {test_value} -> [{low_word}, {high_word}]")
+            response = self.plc_comm.client.write_registers(41088, [low_word, high_word], unit=1)
+            logger.info(f"[测试写入] 响应: {response}, 类型: {type(response)}")
+            
+            # 检查响应
+            if hasattr(response, 'isError'):
+                if response.isError():
+                    QMessageBox.critical(self, "错误", f"写入失败! 响应: {response}")
+                    return
+            elif hasattr(response, 'function_code'):
+                if response.function_code not in [0x10, 16]:
+                    QMessageBox.critical(self, "错误", f"写入失败! 功能码: {response.function_code}")
+                    return
+            
+            QMessageBox.information(self, "成功", 
+                f"测试写入HD0={test_value}成功!\n\n"
+                f"原始数据: [{low_word}, {high_word}]\n\n"
+                f"正在读取验证...")
+            
+            # 读取验证
+            import time
+            time.sleep(0.5)
+            result = self.plc_comm.read_holding_float(41088)
+            if result is not None:
+                QMessageBox.information(self, "验证结果", 
+                    f"写入后读取值: {result:.4f}\n"
+                    f"期望值: {test_value:.4f}\n"
+                    f"匹配: {'是' if abs(result - test_value) < 0.001 else '否'}")
+            else:
+                QMessageBox.warning(self, "验证失败", "无法读取HD0寄存器")
+                
+        except Exception as e:
+            import traceback
+            QMessageBox.critical(self, "异常", f"写入异常:\n{str(e)}\n\n{traceback.format_exc()}")
+    
+    def _refresh_hd_values_from_plc(self):
+        """从PLC立即读取HD寄存器值并更新UI"""
+        try:
+            # 读取浮点数寄存器
+            float_regs = [
+                (41088, 'hd0', self.high_charge_pressure),
+                (41092, 'hd4', self.low_charge_pressure),
+                (41096, 'hd8', self.air_pressure_alarm),
+                (41098, 'hd10', self.high_exhaust_pressure),
+                (41100, 'hd12', self.comp_air_pressure_alarm),
+                (41102, 'hd14', self.low_exhaust_pressure),
+                (41118, 'hd30', self.high_tolerance),
+                (41122, 'hd34', self.low_tolerance),
+                (41126, 'hd38', self.low_exhaust_set),
+            ]
+            
+            for addr, _, widget in float_regs:
+                val = self.plc_comm.read_holding_float(addr)
+                if val is not None:
+                    widget.blockSignals(True)
+                    widget.setValue(val)
+                    widget.blockSignals(False)
+            
+            # 读取整数寄存器
+            int_regs = [
+                (41104, 'hd16', self.high_timeout),
+                (41106, 'hd18', self.low_timeout),
+                (41108, 'hd20', self.hold_time),
+                (41110, 'hd22', self.exhaust_timeout),
+                (41112, 'hd24', self.door_delay),
+            ]
+            
+            for addr, _, widget in int_regs:
+                val = self.plc_comm.read_holding_register(addr)
+                if val is not None:
+                    widget.blockSignals(True)
+                    widget.setValue(val)
+                    widget.blockSignals(False)
+        except Exception as e:
+            logger.error(f"刷新HD值失败: {e}")
     
     def update_hd_display(self, data):
         """从PLC更新HD寄存器显示值
@@ -5612,7 +6192,13 @@ class SettingsPage(QWidget):
         - 使用blockSignals防止更新时触发valueChanged信号
         - 如果用户正在编辑某个输入框，则跳过该输入框的更新
         - 防止PLC数据覆盖用户的输入
+        - 写入保护期（2秒）内跳过更新，防止轮询覆盖刚写入的值
         """
+        import time
+        # 检查是否在写入保护期内
+        if time.time() < self._write_protection_until:
+            return  # 跳过更新
+        
         # 浮点数寄存器 - HD0, HD4, HD8, HD10, HD12, HD14, HD30, HD34, HD38
         try:
             # 高压充压 (HD0)
@@ -6238,6 +6824,9 @@ class MainWindow(QMainWindow):
         
         # 程序启动时自动连接PLC（默认IP地址192.168.1.2）
         self._auto_connect_plc()
+        
+        # 进入系统后自动最大化窗口
+        self.showMaximized()
     
     def _auto_connect_plc(self):
         """自动连接到PLC（默认IP地址192.168.1.2）"""
